@@ -36,3 +36,7 @@ once_cell = "1.19"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }
+
+[[example]]
+name = "quickstart"
+path = "examples/quickstart.rs"

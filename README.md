@@ -1,13 +1,20 @@
 # agent-pay (Rust)
 
-> L402 (HTTP 402 + Lightning) with DID-signed invoices for agent-to-agent payments.
-> Rust port of [`@p-vbordei/agent-pay`](https://github.com/p-vbordei/agent-pay).
-
 [![CI](https://github.com/p-vbordei/agent-pay-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/p-vbordei/agent-pay-rs/actions/workflows/ci.yml)
-[![Spec v1.0](https://img.shields.io/badge/spec-v1.0-blue)](./SPEC.md)
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](./LICENSE)
+[![Spec](https://img.shields.io/badge/spec-v0.1-blue)](./SPEC.md)
+[![License](https://img.shields.io/badge/license-Apache%202.0-green)](./LICENSE)
 
-Same SPEC, same conformance vectors as the TypeScript reference. The same C1-missing, C1-bad-sig, C2, C3, C4 scenarios pass here.
+> **Idiomatic Rust port of [`@p-vbordei/agent-pay`](https://github.com/p-vbordei/agent-pay).** L402 + DID-signed invoices for agent-to-agent Lightning payments. Wire-compatible with the TS reference; ships an in-memory mock LND so tests and demos run without a real node.
+
+## What's in the box
+
+- `Paywall::process_request(path, headers, inner)` — L402 challenge/response middleware, framework-agnostic.
+- `Token` — L402 macaroon-style bearer token (HMAC SHA-256 `{payload}.{hmac}`).
+- `BOLT11` — parse + encode Lightning invoices via the `lightning-invoice` crate (with the modern `payment_secret` tag).
+- `JWS` — DID-bound envelope (Ed25519 + JCS-canonical headers/payloads).
+- `MemoryNode` — mock LND for tests and offline demos (shared `MemoryLedger` between server and client wallets).
+- `LndRest` — real LND adapter (optional, skipped unless `AGENT_PAY_INTEGRATION=1`).
+- `ReplayCache` — preimage-based replay protection keyed by `payment_hash`.
 
 ## Install
 
@@ -19,12 +26,10 @@ agent-pay = "0.1"
 ## Quickstart
 
 ```rust
-use std::collections::HashMap;
 use std::sync::Arc;
 use agent_pay::{
-    did_key_from_public_key, fetch_with_l402, generate_key_pair, FetchOptions,
-    FetchResponse, InnerHandler, LightningNode, MemoryLedger, MemoryNode, Paywall,
-    PaywallOptions, PaywallResponse,
+    did_key_from_public_key, fetch_with_l402, generate_key_pair, FetchOptions, InnerHandler,
+    LightningNode, MemoryLedger, MemoryNode, Paywall, PaywallOptions, PaywallResponse,
 };
 
 #[tokio::main]
@@ -35,68 +40,70 @@ async fn main() {
     let server: Arc<dyn LightningNode> = Arc::new(MemoryNode::new(ledger.clone(), "server"));
     let client: Arc<dyn LightningNode> = Arc::new(MemoryNode::new(ledger.clone(), "client"));
 
-    let opts = PaywallOptions::new(
-        did.clone(), kp.private_key, 1000, "/report",
-        server, b"thirty-two-byte-test-secret-pad!".to_vec(),
-    );
-    let paywall = Arc::new(Paywall::new(opts));
-
+    let paywall = Arc::new(Paywall::new(PaywallOptions::new(
+        did.clone(), kp.private_key, 1000, "/report", server,
+        b"thirty-two-byte-test-secret-pad!".to_vec(),
+    )));
     let handler: InnerHandler = Arc::new(|_p, _h| Box::pin(async move {
-        Ok(PaywallResponse {
-            status: 200,
-            json: Some(serde_json::json!({ "insight": "paid content" })),
-            ..Default::default()
-        })
+        Ok(PaywallResponse { status: 200,
+            json: Some(serde_json::json!({ "insight": "agents charging agents works." })),
+            ..Default::default() })
     }));
-
-    let pay = paywall.clone();
-    let fetch: agent_pay::FetchFn = Arc::new(move |url, headers| {
-        let pay = pay.clone();
-        let handler = handler.clone();
-        Box::pin(async move {
-            let path = url.split_once("://").and_then(|(_, x)| x.split_once('/')).map(|(_, p)| format!("/{p}")).unwrap_or(url.clone());
-            let resp = pay.process_request(&path, headers, Some(handler)).await?;
-            Ok(FetchResponse {
-                status: resp.status,
-                headers: resp.headers,
-                body: resp.body,
-                json: resp.json,
-            })
-        })
-    });
-
-    let mut fopts = FetchOptions::new(client, 5000, fetch);
-    fopts.expected_did = Some(did);
-    let res = fetch_with_l402("http://x/report", fopts).await.unwrap();
-    println!("{:?}", res.json);
+    // see examples/quickstart.rs for the FetchFn wiring
 }
 ```
 
+Run the full demo:
+
+```bash
+cargo run --example quickstart
+```
+
+```
+server DID: did:key:z6Mk…
+status:  200
+payload: {"insight":"agents charging agents works."}
+receipt: eyJhbGciOiJFZERTQSIsImtpZCI6ImRpZDprZXk6ejZNa…
+```
+
+## How it relates
+
+| Language | Package | Source of truth |
+| --- | --- | --- |
+| TypeScript | [`@p-vbordei/agent-pay`](https://github.com/p-vbordei/agent-pay) | reference |
+| Python | [`agent-pay-py`](https://github.com/p-vbordei/agent-pay-py) | port |
+| Rust | `agent-pay` (this) | port |
+
 ## Conformance
+
+This port passes the same `C1`–`C4` clauses as the TS reference and adds a full e2e round-trip:
+
+- **C1-missing** — client rejects 402 missing `X-Did-Invoice`.
+- **C1-bad-sig** — client rejects 402 with a tampered `X-Did-Invoice` JWS.
+- **C2** — happy-path: valid invoice paid → 200 with verified `X-Payment-Receipt`.
+- **C3** — server rejects a replayed preimage with 401.
+- **C4** — client rejects when `invoice_hash` mismatches BOLT11.
+- **e2e** — `Paywall` + `MemoryNode` round-trip end to end (`tests/e2e.rs`).
 
 ```bash
 cargo test
 ```
 
-The conformance vectors (`vectors/c1-*.json`, `c2-*.json`, `c3-*.json`, `c4-*.json`) are byte-identical to the TS reference's `conformance/vectors/`.
+Vectors live in [`vectors/`](./vectors) and are byte-identical to the TS suite's `conformance/vectors/` for the JWS + token layers. BOLT11 wire bytes differ across libraries even with identical contents — see [`docs/architecture.md`](./docs/architecture.md#bolt11-wire-format-caveat) for why.
 
-## Implementation parity
+## Architecture
 
-| TS file | Rust module |
-| --- | --- |
-| `src/bolt11.ts` | `agent_pay::bolt11` |
-| `src/client.ts` | `agent_pay::client` |
-| `src/envelope.ts` | `agent_pay::envelope` |
-| `src/jcs.ts` | `agent_pay::jcs` |
-| `src/jws.ts` | `agent_pay::jws` |
-| `src/keys.ts` | `agent_pay::keys` |
-| `src/lightning.ts` | `agent_pay::lightning` |
-| `src/lnd-rest.ts` | `agent_pay::lnd_rest` |
-| `src/memory-node.ts` | `agent_pay::memory_node` |
-| `src/replay.ts` | `agent_pay::replay` |
-| `src/server.ts` | `agent_pay::server` |
-| `src/token.ts` | `agent_pay::token` |
+See [docs/architecture.md](./docs/architecture.md).
+
+## Development
+
+```bash
+git clone https://github.com/p-vbordei/agent-pay-rs
+cd agent-pay-rs
+cargo test
+cargo clippy --all-targets -- -D warnings
+```
 
 ## License
 
-Apache 2.0 - see [LICENSE](./LICENSE).
+Apache-2.0 — see [LICENSE](./LICENSE).
