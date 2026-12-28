@@ -75,10 +75,7 @@ async fn main() {
     println!("status:  {}", res.status);
     println!(
         "payload: {}",
-        res.json
-            .as_ref()
-            .map(|v| v.to_string())
-            .unwrap_or_default()
+        res.json.as_ref().map(|v| v.to_string()).unwrap_or_default()
     );
     let head = &receipt[..receipt.len().min(64)];
     let suffix = if receipt.len() > 64 { "..." } else { "" };
